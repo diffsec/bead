@@ -1,63 +1,41 @@
 # bead
 
-bead is a memory service for coding agents. It keeps memory as Markdown files on disk. A local proxy delivers the memory to the model on every turn, so the agent does not have to ask for it.
-
-- Facts have typed keys and versions. The current value is always the highest version, so search never returns a superseded value.
-- BM25 search (SQLite FTS5) covers the facts and the raw history of earlier sessions.
-- The proxy works with any harness that lets you set the Anthropic base URL, including Claude Code with a Team or Enterprise subscription.
-- A nightly dream job extracts facts from new sessions with Ollama, Anthropic or an OpenAI-compatible model. A change to a value that you stated goes to a review queue.
-- `forget` removes a value from facts, raw history, the index, episodes and the review queue. `seal` encrypts a fact with age.
-
-[DESIGN.md](DESIGN.md) explains the design, the rules and the known gaps.
+bead keeps the verbatim log of every Claude Code session on your machine in SQLite with full-text search. It gives the model four read-only MCP tools to search that log. The model decides what to look up. bead injects nothing into the prompt. DESIGN.md explains the design and the reasons for it.
 
 ## Install
 
-bead needs Go 1.27 or later and builds without cgo.
-
 ```sh
-go install github.com/diffsec/bead/cmd/bead@latest
+CGO_ENABLED=0 go build -o ~/go/bin/bead ./cmd/bead
 bead setup
 ```
 
-`bead setup` sets up the machine in one step:
-
-- It writes a default `~/.bead/config.yaml` if none exists.
-- It offers to create the vault for sealed facts.
-- It installs and loads the proxy and the nightly job as launchd agents.
-- It adds a `claude` shell function that routes Claude Code through the proxy.
-
-Run it again at any time. It keeps an existing configuration and vault. Open a new terminal after the setup.
-
-## Configure the dream model
-
-Put the model configuration in `~/.bead/config.yaml`:
-
-```yaml
-dream:
-  provider: openai          # ollama | anthropic | openai
-  model: your-model
-  base_url: https://example.com/v1
-  api_key_command: security find-generic-password -s bead-openai -w
-```
-
-The nightly job runs under launchd, which does not pass shell variables. Use `api_key_command` for a hosted provider.
+`bead setup` imports all transcripts under `~/.claude/projects`. Then it runs `claude mcp add --scope user bead -- <path to bead> mcp`, which makes the tools available in every Claude Code session. To remove the tools, run `claude mcp remove --scope user bead`.
 
 ## Use
 
-```sh
-bead write --key project/demo/db-port "The dev database listens on port 5434."
-bead search "database port"
-bead history project/demo/db-port
-bead curate                 # review, pin, seal and forget with Claude Code
-bead queue                  # proposals from the dream job that wait for you
-bead forget --match "text"  # remove text from every place bead stores it
-```
-
-Run `bead help` for every command.
-
-## Test
+The model calls the tools by itself. You can run the same searches from a terminal:
 
 ```sh
-CGO_ENABLED=0 go test ./...
-bead eval evals/supersession.yaml
+bead sessions --project bead              # sessions, newest first
+bead search --project bead rerank timeout # FTS5 search, ranked
+bead read 76da64d9 630 646                # turns 630 to 646, verbatim
+bead query "SELECT project, count(*) FROM sessions GROUP BY project"
+bead status                               # log path, sessions, turns, size
 ```
+
+A session id prefix works wherever a session id is needed.
+
+## Forget
+
+```sh
+bead forget "sk-live-1234"
+```
+
+This command shows the matching turns and asks before it deletes them. The deleted turns do not come back from a later import. Claude Code's own transcript files still contain the text. bead lists those files, and you delete them yourself.
+
+## Configuration
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `BEAD_HOME` | `~/.bead` | Directory of `log.db`. |
+| `CLAUDE_CONFIG_DIR` | `~/.claude` | bead reads transcripts from `<CLAUDE_CONFIG_DIR>/projects`. |

@@ -1,54 +1,30 @@
-// Package mcp is a Model Context Protocol server over stdio for bead.
-//
-// The normal server has recall and remember. The admin server, which
-// `bead curate` starts, adds tools to inspect, pin, reinforce, seal and
-// forget. No tool returns the text of a sealed fact, and no tool takes a
-// passphrase, so sealed values never reach the model.
-//
-// Destructive tools work in two calls. The first call returns a preview
-// and a confirm token. The second call, with the token, does the change.
-// A token is valid for one use and for 10 minutes.
+// Package mcp is a Model Context Protocol server over stdio. It gives the
+// model four read-only tools over the event log: list sessions, search
+// turns, read a window of turns, and run a SELECT. The model decides what
+// to look up. The server injects nothing.
 package mcp
 
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
 	"sync"
-	"time"
-
-	"github.com/diffsec/bead/internal/memory"
 )
 
 const protocolVersion = "2025-06-18"
 
+// Refresher brings the log up to date with the transcripts before a tool
+// reads it.
+type Refresher func(context.Context) error
+
 // Server handles one stdio session.
 type Server struct {
-	mem   *memory.Memory
-	admin bool
-	tools map[string]tool
-	order []string
-
-	mu     sync.Mutex
-	tokens map[string]pending
-	now    func() time.Time
-}
-
-type pending struct {
-	action  string // "forget:<key>" or "match:<text>"
-	expires time.Time
-}
-
-// New returns a server. admin adds the curation tools.
-func New(mem *memory.Memory, admin bool) *Server {
-	s := &Server{mem: mem, admin: admin, tokens: map[string]pending{}, now: time.Now}
-	s.register()
-	return s
+	tools   map[string]tool
+	order   []string
+	project string // the project of the working directory, for the instructions
+	refresh Refresher
+	mu      sync.Mutex // one refresh at a time
 }
 
 type rpcRequest struct {
@@ -92,8 +68,7 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 			continue // a notification needs no response
 		}
 		result, rerr := s.handle(ctx, req)
-		resp := rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result, Error: rerr}
-		if err := enc.Encode(resp); err != nil {
+		if err := enc.Encode(rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result, Error: rerr}); err != nil {
 			return err
 		}
 	}
@@ -111,15 +86,11 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) (any, *rpcError) {
 		if p.ProtocolVersion != "" {
 			v = p.ProtocolVersion
 		}
-		name := "bead"
-		if s.admin {
-			name = "bead-admin"
-		}
 		return map[string]any{
 			"protocolVersion": v,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": name, "version": "0.1.0"},
-			"instructions":    instructions(s.admin),
+			"serverInfo":      map[string]any{"name": "bead", "version": "0.2.0"},
+			"instructions":    instructions(s.project),
 		}, nil
 	case "ping":
 		return map[string]any{}, nil
@@ -127,11 +98,10 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) (any, *rpcError) {
 		list := make([]map[string]any, 0, len(s.order))
 		for _, name := range s.order {
 			t := s.tools[name]
-			entry := map[string]any{"name": name, "description": t.description, "inputSchema": t.schema}
-			if t.destructive {
-				entry["annotations"] = map[string]any{"destructiveHint": true}
-			}
-			list = append(list, entry)
+			list = append(list, map[string]any{
+				"name": name, "description": t.description, "inputSchema": t.schema,
+				"annotations": map[string]any{"readOnlyHint": true},
+			})
 		}
 		return map[string]any{"tools": list}, nil
 	case "tools/call":
@@ -149,6 +119,7 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) (any, *rpcError) {
 		if len(p.Arguments) == 0 {
 			p.Arguments = json.RawMessage("{}")
 		}
+		s.Refresh(ctx)
 		text, err := t.call(ctx, p.Arguments)
 		if err != nil {
 			return toolResult(err.Error(), true), nil
@@ -158,6 +129,17 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) (any, *rpcError) {
 	return nil, &rpcError{-32601, "method not found: " + req.Method}
 }
 
+// Refresh reads new transcript lines into the log. A failure leaves the
+// log as it was, and the tools still answer from it.
+func (s *Server) Refresh(ctx context.Context) {
+	if s.refresh == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.refresh(ctx) // the log is still readable; bead ingest reports errors
+}
+
 func toolResult(text string, isError bool) map[string]any {
 	return map[string]any{
 		"content": []map[string]any{{"type": "text", "text": text}},
@@ -165,45 +147,15 @@ func toolResult(text string, isError bool) map[string]any {
 	}
 }
 
-// issue returns a new confirm token for an action.
-func (s *Server) issue(action string) (string, error) {
-	b := make([]byte, 8)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
+func instructions(project string) string {
+	s := "bead holds the verbatim log of every past agent session on this machine: each user message, " +
+		"assistant reply, tool call and tool result, across all projects. Nothing in it is summarised. " +
+		"Search it when the user refers to earlier work, when you need a decision, command, value, path or " +
+		"preference that is not in this conversation, or before you ask the user to repeat something. " +
+		"Start with sessions_search, then sessions_read around a hit for the context. " +
+		"Use sessions_query for counts, dates and joins. Newer turns override older ones on the same subject."
+	if project != "" {
+		s += " The current project is \"" + project + "\"; pass it as project to narrow a search."
 	}
-	tok := hex.EncodeToString(b)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.tokens[tok] = pending{action: action, expires: s.now().Add(10 * time.Minute)}
-	return tok, nil
-}
-
-// redeem uses up a token. It fails if the token is unknown, expired, or
-// was issued for a different action.
-func (s *Server) redeem(tok, action string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p, ok := s.tokens[tok]
-	delete(s.tokens, tok)
-	switch {
-	case !ok:
-		return errors.New("unknown or used confirm token; call the tool again without a token for a new preview")
-	case s.now().After(p.expires):
-		return errors.New("the confirm token expired; call the tool again without a token for a new preview")
-	case p.action != action:
-		return fmt.Errorf("the confirm token is for a different action (%s)", p.action)
-	}
-	return nil
-}
-
-func instructions(admin bool) string {
-	if !admin {
-		return "bead stores long-term memory. Call recall before you depend on a fact about the user or the project " +
-			"that is not in the conversation. Call remember when the user states a durable fact or preference. " +
-			"Use a stable key such as project/<name>/<topic>; a new value for the same key replaces the old one."
-	}
-	return "This is a bead curation session. The person wants to review, correct, pin, seal and delete stored memories. " +
-		"Start with the summary tool. Before any forget or seal, show the preview to the person and wait for their " +
-		"explicit approval; then call the tool again with the confirm token. Never ask for the vault passphrase. " +
-		"Sealed values cannot be read here; the person can read them with `bead sealed show KEY` in a terminal."
+	return s
 }

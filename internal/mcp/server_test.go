@@ -4,166 +4,83 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"regexp"
+	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/diffsec/bead/internal/fact"
-	"github.com/diffsec/bead/internal/memory"
-	"github.com/diffsec/bead/internal/store"
+	"github.com/diffsec/bead/internal/eventlog"
 )
 
-type session struct {
-	t   *testing.T
-	srv *Server
-	id  int
-}
-
-func newSession(t *testing.T, admin bool) (*session, *memory.Memory) {
-	t.Helper()
-	t.Setenv("USER", "tester")
-	m, err := memory.Open(context.Background(), t.TempDir())
+func TestToolsOverStdio(t *testing.T) {
+	ctx := context.Background()
+	log, err := eventlog.Open(filepath.Join(t.TempDir(), "log.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := m.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	return &session{t: t, srv: New(m, admin)}, m
-}
-
-// rpc sends one request and returns the decoded response.
-func (s *session) rpc(method string, params any) map[string]any {
-	s.t.Helper()
-	s.id++
-	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": s.id, "method": method, "params": params})
+	defer func() { _ = log.Close() }()
+	if _, err := log.Apply(ctx, eventlog.Batch{
+		Source:   eventlog.Source{Path: "/x"},
+		Sessions: []eventlog.Session{{ID: "s-1", Source: "test", Project: "demo"}},
+		Turns:    []eventlog.Turn{{SessionID: "s-1", At: "2026-11-01T10:00:00Z", Role: "user", Kind: "text", Key: "k", Text: "deploys go through buildkite"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	refreshed := 0
+	s := New(log, "demo", func(context.Context) error { refreshed++; return nil })
+	var in bytes.Buffer
+	for i, m := range []map[string]any{
+		{"method": "initialize", "params": map[string]any{"protocolVersion": "2025-06-18"}},
+		{"method": "tools/list"},
+		{"method": "tools/call", "params": map[string]any{"name": "sessions_search", "arguments": map[string]any{"query": "buildkite", "exclude_session": "other"}}},
+		{"method": "tools/call", "params": map[string]any{"name": "sessions_read", "arguments": map[string]any{"session": "s-", "around": 1}}},
+		{"method": "tools/call", "params": map[string]any{"name": "sessions_query", "arguments": map[string]any{"sql": "SELECT count(*) AS n FROM turns"}}},
+		{"method": "tools/call", "params": map[string]any{"name": "sessions_query", "arguments": map[string]any{"sql": "DELETE FROM turns"}}},
+	} {
+		m["jsonrpc"], m["id"] = "2.0", i+1
+		b, _ := json.Marshal(m)
+		in.Write(append(b, '\n'))
+	}
 	var out bytes.Buffer
-	// A notification first: it must not produce a response line.
-	in := `{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" + string(req) + "\n"
-	if err := s.srv.Serve(context.Background(), strings.NewReader(in), &out); err != nil {
-		s.t.Fatal(err)
+	if err := s.Serve(ctx, &in, &out); err != nil {
+		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 1 {
-		s.t.Fatalf("expected one response line, got %d: %s", len(lines), out.String())
+	if len(lines) != 6 {
+		t.Fatalf("got %d responses: %s", len(lines), out.String())
 	}
-	var resp map[string]any
-	if err := json.Unmarshal([]byte(lines[0]), &resp); err != nil {
-		s.t.Fatal(err)
+	text := func(i int) (string, bool) {
+		var r struct {
+			Result struct {
+				Content []struct{ Text string }
+				IsError bool
+			}
+		}
+		if err := json.Unmarshal([]byte(lines[i]), &r); err != nil {
+			t.Fatal(err)
+		}
+		return r.Result.Content[0].Text, r.Result.IsError
 	}
-	return resp
-}
-
-func (s *session) call(name string, args any) (string, bool) {
-	s.t.Helper()
-	resp := s.rpc("tools/call", map[string]any{"name": name, "arguments": args})
-	if resp["error"] != nil {
-		s.t.Fatalf("%s: %v", name, resp["error"])
+	if !strings.Contains(lines[0], `current project is \"demo\"`) {
+		t.Errorf("instructions do not name the project: %s", lines[0])
 	}
-	res := resp["result"].(map[string]any)
-	text := res["content"].([]any)[0].(map[string]any)["text"].(string)
-	return text, res["isError"].(bool)
-}
-
-func toolNames(s *session) []string {
-	tools := s.rpc("tools/list", nil)["result"].(map[string]any)["tools"].([]any)
-	var names []string
-	for _, t := range tools {
-		names = append(names, t.(map[string]any)["name"].(string))
-	}
-	return names
-}
-
-func TestInitializeAndToolSets(t *testing.T) {
-	s, _ := newSession(t, false)
-	init := s.rpc("initialize", map[string]any{"protocolVersion": "2025-06-18"})["result"].(map[string]any)
-	if init["protocolVersion"] != "2025-06-18" || init["serverInfo"].(map[string]any)["name"] != "bead" {
-		t.Fatalf("initialize = %v", init)
-	}
-	if got := strings.Join(toolNames(s), ","); got != "recall,remember" {
-		t.Fatalf("normal tools = %s", got)
-	}
-	admin, _ := newSession(t, true)
-	names := strings.Join(toolNames(admin), ",")
-	for _, want := range []string{"summary", "forget", "forget_matching", "seal", "pin", "reinforce", "history"} {
-		if !strings.Contains(names, want) {
-			t.Fatalf("admin tools %s lack %s", names, want)
+	for _, name := range []string{"sessions_list", "sessions_search", "sessions_read", "sessions_query"} {
+		if !strings.Contains(lines[1], `"`+name+`"`) {
+			t.Errorf("tools/list lacks %s", name)
 		}
 	}
-	if resp := s.rpc("no/such", nil); resp["error"] == nil {
-		t.Fatal("unknown method must return an error")
+	if got, isErr := text(2); isErr || !strings.Contains(got, "s-1 #1") || !strings.Contains(got, "«buildkite»") {
+		t.Errorf("search = %q", got)
 	}
-}
-
-var tokenRe = regexp.MustCompile(`confirm_token "([0-9a-f]+)"`)
-
-func TestForgetNeedsPreviewToken(t *testing.T) {
-	s, m := newSession(t, true)
-	if text, isErr := s.call("remember", map[string]any{"key": "user/editor", "type": "user", "body": "The user edits in Zed."}); isErr {
-		t.Fatal(text)
+	if got, isErr := text(3); isErr || !strings.Contains(got, "deploys go through buildkite") {
+		t.Errorf("read = %q", got)
 	}
-	if text, isErr := s.call("forget", map[string]any{"key": "user/editor", "confirm_token": "deadbeef"}); !isErr {
-		t.Fatalf("a made-up token was accepted: %s", text)
+	if got, isErr := text(4); isErr || !strings.HasPrefix(got, "n\n1\n") {
+		t.Errorf("query = %q", got)
 	}
-	preview, _ := s.call("forget", map[string]any{"key": "user/editor"})
-	if _, err := m.Store.Current("user/editor"); err != nil {
-		t.Fatal("the preview deleted the fact")
+	if _, isErr := text(5); !isErr {
+		t.Errorf("DELETE was not refused")
 	}
-	tok := tokenRe.FindStringSubmatch(preview)
-	if tok == nil {
-		t.Fatalf("no token in preview: %s", preview)
-	}
-	if text, isErr := s.call("seal", map[string]any{"key": "user/editor", "confirm_token": tok[1]}); !isErr {
-		t.Fatalf("a forget token was accepted for seal: %s", text)
-	}
-	preview, _ = s.call("forget", map[string]any{"key": "user/editor"})
-	tok = tokenRe.FindStringSubmatch(preview)
-	if text, isErr := s.call("forget", map[string]any{"key": "user/editor", "confirm_token": tok[1]}); isErr {
-		t.Fatal(text)
-	}
-	if text, isErr := s.call("forget", map[string]any{"key": "user/editor", "confirm_token": tok[1]}); !isErr {
-		t.Fatalf("a used token was accepted again: %s", text)
-	}
-}
-
-func TestSealedValueNeverReturned(t *testing.T) {
-	s, m := newSession(t, true)
-	if err := m.Vault.Init("test passphrase 123"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.Write(context.Background(), store.WriteInput{Key: "user/pin", Type: fact.TypeUser, Body: "PIN 7391", Sensitivity: fact.SensitivitySecret}); err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []struct {
-		name string
-		args map[string]any
-	}{
-		{"recall", map[string]any{"query": "pin 7391"}},
-		{"search", map[string]any{"query": "pin", "include_superseded": true}},
-		{"history", map[string]any{"key": "user/pin"}},
-		{"summary", map[string]any{}},
-		{"list_sealed", map[string]any{}},
-		{"forget", map[string]any{"key": "user/pin"}},
-	} {
-		text, _ := s.call(c.name, c.args)
-		if strings.Contains(text, "7391") {
-			t.Fatalf("%s returned the sealed value: %s", c.name, text)
-		}
-	}
-}
-
-func TestNormalRememberIsAgentObserved(t *testing.T) {
-	s, m := newSession(t, false)
-	if text, isErr := s.call("remember", map[string]any{"key": "project/demo/ci", "body": "CI runs on Buildkite."}); isErr {
-		t.Fatal(text)
-	}
-	f, err := m.Store.Current("project/demo/ci")
-	if err != nil || f.Trust != fact.TrustAgentObserved {
-		t.Fatalf("fact = %+v, %v", f, err)
-	}
-	if text, _ := s.call("recall", map[string]any{"query": "which CI"}); !strings.Contains(text, "Buildkite") {
-		t.Fatalf("recall = %s", text)
+	if refreshed != 4 {
+		t.Errorf("refresh ran %d times, want once per tool call (4)", refreshed)
 	}
 }
