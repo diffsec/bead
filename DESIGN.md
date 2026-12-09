@@ -61,14 +61,20 @@ A query stops after 10 seconds. The tool returns at most `limit` rows and cuts e
 
 ## Forget
 
-`bead forget TEXT` shows the matching turns and asks for confirmation. Then it does these steps:
+`bead forget TEXT` shows what matches and asks for confirmation. Then it does these steps:
 
 1. It deletes every turn that contains the text, ignoring case.
 2. It clears every session title that contains the text.
 3. It records the deleted keys in `forgotten`, so a later import does not add the turns again.
 4. It optimizes the FTS index and truncates the WAL. With `secure_delete`, the freed pages are zeroed.
+5. It moves every Claude Code transcript that contains the text to `<BEAD_HOME>/archive/claude-code/`, at the same relative path. In the archived copy, each match is replaced by `[forgotten]`, so the rest of the session stays readable.
+6. It replaces the text in every file that is already in the archive.
 
-Do not expect forget to remove the text from the source transcripts. bead does not change Claude Code's files. After a forget, bead lists every transcript that still contains the text, so you can delete those files yourself.
+A match covers the text as typed and as JSON escapes it, because transcripts are JSON. If an archived file still contains the text in another encoding, bead prints a warning.
+
+Step 5 skips a transcript that changed in the last 10 minutes, because a running session can still append to it. Run the same forget again after that session ends. If Claude Code later writes a new file at an archived path, the next forget appends it to the archived file.
+
+A moved transcript leaves `~/.claude/projects`, so `claude --resume` no longer lists that session.
 
 A forget covers only turns that exist when it runs. A later session that repeats the text adds new turns.
 
@@ -78,4 +84,3 @@ A forget covers only turns that exist when it runs. A later session that repeats
 - Readers for harnesses other than Claude Code.
 - Sealing (encryption) of selected turns. Version 0.1 had an age vault for facts. Version 0.2 removed it.
 
-The data of version 0.1 stays in `~/.bead/store` and `~/.bead/index.db`. bead 0.2 does not read these files.

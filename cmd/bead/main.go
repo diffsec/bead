@@ -4,7 +4,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -232,82 +231,6 @@ func cmdQuery(ctx context.Context, log *eventlog.Log, args []string, out io.Writ
 		p.f("(cut at 1000 rows)\n")
 	}
 	return errors.Join(p.err, w.Flush())
-}
-
-func cmdForget(ctx context.Context, log *eventlog.Log, args []string, in io.Reader, out io.Writer) error {
-	fs := flag.NewFlagSet("forget", flag.ContinueOnError)
-	yes := fs.Bool("yes", false, "do not ask")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	needle := strings.Join(fs.Args(), " ")
-	turns, titles, err := log.Matching(ctx, needle)
-	if err != nil {
-		return err
-	}
-	if len(turns) == 0 && len(titles) == 0 {
-		_, err := fmt.Fprintln(out, "No turn or session title contains that text.")
-		return err
-	}
-	p := &printer{w: out}
-	p.f("%d turns and %d session titles contain the text. Examples:\n", len(turns), len(titles))
-	for _, t := range turns[:min(len(turns), 5)] {
-		p.f("  %s #%d %s %s: %s\n", t.SessionID, t.Seq, t.At, t.Kind, eventlog.Cut(strings.Join(strings.Fields(t.Text), " "), 100))
-	}
-	if !*yes {
-		p.f("Delete them from the log? This cannot be undone. [y/N] ")
-		if p.err != nil {
-			return p.err
-		}
-		ans, _ := bufio.NewReader(in).ReadString('\n') // no answer means no
-		if a := strings.ToLower(strings.TrimSpace(ans)); a != "y" && a != "yes" {
-			p.f("Nothing deleted.\n")
-			return p.err
-		}
-	}
-	n, err := log.Forget(ctx, needle)
-	if err != nil {
-		return err
-	}
-	p.f("Deleted %d turns. bead will not read them again from the transcripts.\n", n)
-	files, err := transcriptsContaining(needle)
-	if err != nil {
-		return err
-	}
-	if len(files) > 0 {
-		p.f("The text is still in %d Claude Code transcript files. bead does not change them:\n", len(files))
-		for _, f := range files {
-			p.f("  %s\n", f)
-		}
-	}
-	return p.err
-}
-
-// transcriptsContaining lists the transcript files that still contain
-// needle, ignoring case.
-func transcriptsContaining(needle string) ([]string, error) {
-	root, err := ingest.ClaudeCodeRoot()
-	if err != nil {
-		return nil, err
-	}
-	low := bytes.ToLower([]byte(needle))
-	var out []string
-	for _, pattern := range []string{"*/*.jsonl", "*/*/subagents/*.jsonl"} {
-		files, err := filepath.Glob(filepath.Join(root, pattern))
-		if err != nil {
-			return nil, err
-		}
-		for _, f := range files {
-			data, err := os.ReadFile(f)
-			if err != nil {
-				return nil, err
-			}
-			if bytes.Contains(bytes.ToLower(data), low) {
-				out = append(out, f)
-			}
-		}
-	}
-	return out, nil
 }
 
 func cmdSetup(ctx context.Context, ingestAll func(context.Context) (ingest.Report, error), out io.Writer) error {

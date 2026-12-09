@@ -31,7 +31,7 @@ A session id prefix works wherever a session id is needed.
 bead forget "sk-live-1234"
 ```
 
-This command shows the matching turns and asks before it deletes them. The deleted turns do not come back from a later import. Claude Code's own transcript files still contain the text. bead lists those files, and you delete them yourself.
+This command shows what matches and asks before it changes anything. It deletes the matching turns from the log, and they do not come back from a later import. It moves each Claude Code transcript that contains the text to `~/.bead/archive/claude-code/`, with the text replaced by `[forgotten]`. A transcript that changed in the last 10 minutes stays in place, because a session can still be writing it. Run the forget again after that session ends.
 
 ## Configuration
 
