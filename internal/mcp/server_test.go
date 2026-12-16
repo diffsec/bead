@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,7 +22,7 @@ func TestToolsOverStdio(t *testing.T) {
 	if _, err := log.Apply(ctx, eventlog.Batch{
 		Source:   eventlog.Source{Path: "/x"},
 		Sessions: []eventlog.Session{{ID: "s-1", Source: "test", Project: "demo"}},
-		Turns:    []eventlog.Turn{{SessionID: "s-1", At: "2026-11-01T10:00:00Z", Role: "user", Kind: "text", Key: "k", Text: "deploys go through buildkite"}},
+		Turns:    []eventlog.Turn{{SessionID: "s-1", At: "2026-11-01T10:00:00Z", Role: "tool", Kind: "tool_result", Tool: "bash", Key: "k", Text: "deploys go through buildkite"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +32,7 @@ func TestToolsOverStdio(t *testing.T) {
 	for i, m := range []map[string]any{
 		{"method": "initialize", "params": map[string]any{"protocolVersion": "2025-06-18"}},
 		{"method": "tools/list"},
-		{"method": "tools/call", "params": map[string]any{"name": "sessions_search", "arguments": map[string]any{"query": "buildkite", "exclude_session": "other"}}},
+		{"method": "tools/call", "params": map[string]any{"name": "sessions_search", "arguments": map[string]any{"query": "buildkite", "exclude_session": "other", "role": "tool"}}},
 		{"method": "tools/call", "params": map[string]any{"name": "sessions_read", "arguments": map[string]any{"session": "s-", "around": 1}}},
 		{"method": "tools/call", "params": map[string]any{"name": "sessions_query", "arguments": map[string]any{"sql": "SELECT count(*) AS n FROM turns"}}},
 		{"method": "tools/call", "params": map[string]any{"name": "sessions_query", "arguments": map[string]any{"sql": "DELETE FROM turns"}}},
@@ -66,6 +67,24 @@ func TestToolsOverStdio(t *testing.T) {
 	for _, name := range []string{"sessions_list", "sessions_search", "sessions_read", "sessions_query"} {
 		if !strings.Contains(lines[1], `"`+name+`"`) {
 			t.Errorf("tools/list lacks %s", name)
+		}
+	}
+	var listing struct {
+		Result struct {
+			Tools []struct {
+				Name        string
+				InputSchema struct {
+					Properties map[string]struct{ Enum []string }
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &listing); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range listing.Result.Tools {
+		if tool.Name == "sessions_search" && !slices.Contains(tool.InputSchema.Properties["role"].Enum, "tool") {
+			t.Error("the search schema excludes OMP's tool-result role")
 		}
 	}
 	if got, isErr := text(2); isErr || !strings.Contains(got, "s-1 #1") || !strings.Contains(got, "«buildkite»") {

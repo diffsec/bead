@@ -61,7 +61,7 @@ func New(log *eventlog.Log, project string, refresh Refresher) *Server {
 			"session":         str("Only this session (id or unique prefix)."),
 			"exclude_session": str("Leave out this session, for example the current one."),
 			"kind":            enum("Only this kind of turn.", "text", "thinking", "tool_use", "tool_result", "summary"),
-			"role":            enum("Only this role.", "user", "assistant"),
+			"role":            enum("Only this role.", "user", "assistant", "tool"),
 			"since":           str("Only turns at or after this date or time."),
 			"until":           str("Only turns before this date or time."),
 			"recent":          map[string]any{"type": "boolean", "description": "Order newest first instead of by relevance."},

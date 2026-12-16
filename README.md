@@ -62,3 +62,7 @@ This command shows what matches and asks before it changes anything. It deletes 
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | bead reads transcripts from `<CLAUDE_CONFIG_DIR>/projects`. |
 | `PI_CODING_AGENT_DIR` | `~/.omp/agent` | Bead reads OMP transcripts from this agent directory's `sessions` subdirectory. |
 | `OMP_SESSION_DIR` | `<PI_CODING_AGENT_DIR>/sessions` | Override for OMP transcripts, e.g. when using `omp --session-dir`. |
+
+## Releasing
+
+Push the release commit to `main` first. Then push a `vMAJOR.MINOR.PATCH` tag separately to run the release workflow. Once the release is published, update the tap's `Formula/bead.rb` URLs and hashes from its `checksums.txt`.
