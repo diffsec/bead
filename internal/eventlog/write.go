@@ -11,14 +11,16 @@ type Source struct {
 	Path   string
 	Offset int64 // bytes read, always at a line boundary
 	Size   int64
-	MTime  int64 // unix nanoseconds
+	MTime  int64  // unix nanoseconds
+	Anchor string // fingerprint immediately before Offset
 }
 
 // Source returns the read state of path. ok is false for a new file.
 func (l *Log) Source(ctx context.Context, path string) (s Source, ok bool, err error) {
 	s.Path = path
-	err = l.db.QueryRowContext(ctx, `SELECT offset, size, mtime FROM sources WHERE path = ?`, path).
-		Scan(&s.Offset, &s.Size, &s.MTime)
+	err = l.db.QueryRowContext(ctx, `SELECT offset, size, mtime, coalesce(anchor, '')
+		FROM sources LEFT JOIN source_anchors USING (path) WHERE path = ?`, path).
+		Scan(&s.Offset, &s.Size, &s.MTime, &s.Anchor)
 	if errors.Is(err, sql.ErrNoRows) {
 		return s, false, nil
 	}
@@ -102,10 +104,28 @@ func (l *Log) Apply(ctx context.Context, b Batch) (added int, err error) {
 		b.Source.Path, b.Source.Offset, b.Source.Size, b.Source.MTime); err != nil {
 		return 0, err
 	}
+	if b.Source.Anchor != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO source_anchors (path, anchor) VALUES (?,?)
+			ON CONFLICT (path) DO UPDATE SET anchor = excluded.anchor`, b.Source.Path, b.Source.Anchor); err != nil {
+			return 0, err
+		}
+	} else if _, err := tx.ExecContext(ctx, `DELETE FROM source_anchors WHERE path = ?`, b.Source.Path); err != nil {
+		return 0, err
+	}
 	return added, tx.Commit()
 }
 
 func mergeSession(ctx context.Context, tx *sql.Tx, s Session) error {
+	if s.Title != "" {
+		var forgotten bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM forgotten WHERE key = ?)`,
+			titleKey(s.ID, s.Title)).Scan(&forgotten); err != nil {
+			return err
+		}
+		if forgotten {
+			s.Title = ""
+		}
+	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO sessions (id, parent, source, project, cwd, title)
 		VALUES (?1, ?2, ?3, ?4, ?5, ?6)
 		ON CONFLICT (id) DO UPDATE SET

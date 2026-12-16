@@ -2,7 +2,9 @@ package eventlog
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -70,6 +72,13 @@ func (l *Log) Forget(ctx context.Context, needle string) (n int, err error) {
 		sessions[t.SessionID] = true
 	}
 	for _, id := range titles {
+		var title string
+		if err := tx.QueryRowContext(ctx, `SELECT title FROM sessions WHERE id = ?`, id).Scan(&title); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO forgotten (key) VALUES (?)`, titleKey(id, title)); err != nil {
+			return 0, err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET title = '' WHERE id = ?`, id); err != nil {
 			return 0, err
 		}
@@ -88,4 +97,8 @@ func (l *Log) Forget(ctx context.Context, needle string) (n int, err error) {
 	}
 	_, err = l.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 	return len(turns), err
+}
+
+func titleKey(id, title string) string {
+	return fmt.Sprintf("title:%s:%x", id, sha256.Sum256([]byte(title)))
 }

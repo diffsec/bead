@@ -1,19 +1,15 @@
 // Package ingest reads agent transcripts into the event log.
-//
-// Claude Code writes every session as JSON Lines under
-// ~/.claude/projects/<project>/<session>.jsonl, and every subagent under
-// <session>/subagents/agent-<id>.jsonl. Each read starts at the byte
-// offset where the last read stopped, so a re-run reads only new lines.
 package ingest
 
 import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -47,22 +43,22 @@ func ClaudeCodeRoot() (string, error) {
 
 // ClaudeCode reads every transcript under root into the log.
 func ClaudeCode(ctx context.Context, log *eventlog.Log, root string) (Report, error) {
-	var files []string
-	for _, pattern := range []string{"*/*.jsonl", "*/*/subagents/*.jsonl"} {
-		m, err := filepath.Glob(filepath.Join(root, pattern))
-		if err != nil {
-			return Report{}, err
-		}
-		files = append(files, m...)
+	files, err := (TranscriptSet{Root: root, Name: "claude-code"}).Paths()
+	if err != nil {
+		return Report{}, err
 	}
+	return readAll(ctx, log, files, readClaudeCode)
+}
+
+func readAll(ctx context.Context, log *eventlog.Log, files []string, parse readTranscript) (Report, error) {
 	rep := Report{Files: len(files)}
 	for _, f := range files {
 		if err := ctx.Err(); err != nil {
 			return rep, err
 		}
-		n, read, err := readFile(ctx, log, f)
+		n, read, err := readFile(ctx, log, f, parse)
 		if err != nil {
-			return rep, err
+			return rep, fmt.Errorf("import %s: %w", f, err)
 		}
 		if read {
 			rep.ReadFiles++
@@ -72,11 +68,18 @@ func ClaudeCode(ctx context.Context, log *eventlog.Log, root string) (Report, er
 	return rep, nil
 }
 
-func readFile(ctx context.Context, log *eventlog.Log, path string) (added int, read bool, err error) {
-	info, err := os.Stat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return 0, false, nil // removed since the glob
+type readTranscript func(path string, f *os.File, start int64) (eventlog.Batch, int64, error)
+
+func readFile(ctx context.Context, log *eventlog.Log, path string, parse readTranscript) (added int, read bool, err error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, false, nil // removed since discovery
 	}
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	info, err := f.Stat()
 	if err != nil {
 		return 0, false, err
 	}
@@ -88,26 +91,49 @@ func readFile(ctx context.Context, log *eventlog.Log, path string) (added int, r
 		return 0, false, nil
 	}
 	start := src.Offset
-	if info.Size() < start {
-		start = 0 // the file was rewritten; keys skip what is already stored
-	}
-	f, err := os.Open(path)
+	anchor, err := sourceAnchor(f, start)
 	if err != nil {
 		return 0, false, err
 	}
-	defer func() { err = errors.Join(err, f.Close()) }()
-	if _, err := f.Seek(start, io.SeekStart); err != nil {
-		return 0, false, err
+	if info.Size() < start || src.Anchor != "" && src.Anchor != anchor {
+		start = 0 // old entry keys skip turns already stored
 	}
-	p := newParser(path)
-	consumed, err := p.read(bufio.NewReaderSize(f, 1<<20))
+	b, offset, err := parse(path, f, start)
 	if err != nil {
 		return 0, false, err
 	}
-	b := p.batch()
-	b.Source = eventlog.Source{Path: path, Offset: start + consumed, Size: info.Size(), MTime: info.ModTime().UnixNano()}
+	anchor, err = sourceAnchor(f, offset)
+	if err != nil {
+		return 0, false, err
+	}
+	b.Source = eventlog.Source{Path: path, Offset: offset, Size: info.Size(), MTime: info.ModTime().UnixNano(), Anchor: anchor}
 	n, err := log.Apply(ctx, b)
 	return n, true, err
+}
+
+// Fingerprint the bytes immediately before the checkpoint so a rewrite can
+// be detected even if the file has already grown beyond the old offset.
+func sourceAnchor(f *os.File, offset int64) (string, error) {
+	if offset == 0 {
+		return "", nil
+	}
+	var tail [256]byte
+	n := min(offset, int64(len(tail)))
+	if _, err := f.ReadAt(tail[:n], offset-n); errors.Is(err, io.EOF) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(tail[:n])), nil
+}
+
+func readClaudeCode(path string, f *os.File, start int64) (eventlog.Batch, int64, error) {
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return eventlog.Batch{}, 0, err
+	}
+	p := newParser(path)
+	offset, err := readLines(bufio.NewReaderSize(f, 64*1024), start, p.line)
+	return eventlog.Batch{Sessions: []eventlog.Session{p.session}, Turns: p.turns}, offset, err
 }
 
 type parser struct {
@@ -126,26 +152,19 @@ func newParser(path string) *parser {
 	}
 }
 
-// read parses complete lines and returns how many bytes they took. A last
-// line without a newline is still being written, so it waits for the next
-// run.
-func (p *parser) read(r *bufio.Reader) (int64, error) {
-	var consumed int64
+// readLines ignores an incomplete final line and returns the next offset.
+func readLines(r *bufio.Reader, offset int64, parse func([]byte, int64)) (int64, error) {
 	for {
 		line, err := r.ReadBytes('\n')
 		if errors.Is(err, io.EOF) {
-			return consumed, nil
+			return offset, nil
 		}
 		if err != nil {
-			return consumed, err
+			return offset, err
 		}
-		p.line(line, consumed)
-		consumed += int64(len(line))
+		parse(line, offset)
+		offset += int64(len(line))
 	}
-}
-
-func (p *parser) batch() eventlog.Batch {
-	return eventlog.Batch{Sessions: []eventlog.Session{p.session}, Turns: p.turns}
 }
 
 type line struct {

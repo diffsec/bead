@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"io"
 	"sync"
+
+	"github.com/diffsec/bead/internal/buildinfo"
 )
 
 const protocolVersion = "2025-06-18"
@@ -89,7 +91,7 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) (any, *rpcError) {
 		return map[string]any{
 			"protocolVersion": v,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "bead", "version": "0.2.0"},
+			"serverInfo":      map[string]any{"name": "bead", "version": buildinfo.Version},
 			"instructions":    instructions(s.project),
 		}, nil
 	case "ping":

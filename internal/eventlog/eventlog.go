@@ -88,6 +88,11 @@ var schema = []string{
 		size   INTEGER NOT NULL,
 		mtime  INTEGER NOT NULL
 	)`,
+	// Separate from sources so existing logs can pick up checkpoints in place.
+	`CREATE TABLE IF NOT EXISTS source_anchors (
+		path   TEXT PRIMARY KEY,
+		anchor TEXT NOT NULL
+	)`,
 	// forgotten holds the keys of deleted turns, so a re-read of the
 	// transcript does not bring them back. It holds no text.
 	`CREATE TABLE IF NOT EXISTS forgotten (key TEXT PRIMARY KEY)`,
@@ -140,7 +145,7 @@ type Turn struct {
 	SessionID string
 	Seq       int
 	At        string // RFC 3339
-	Role      string // user | assistant
+	Role      string // user | assistant | tool
 	Kind      string // text | thinking | tool_use | tool_result | summary
 	Tool      string // tool name for tool_use and tool_result
 	Ref       string // tool_use id, which links a result to its call

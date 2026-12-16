@@ -15,6 +15,7 @@ func TestForgetArchivesRedactedTranscripts(t *testing.T) {
 	cc, bh := t.TempDir(), t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", cc)
 	t.Setenv("BEAD_HOME", bh)
+	t.Setenv("OMP_SESSION_DIR", t.TempDir())
 	line := func(uuid, text string) string {
 		return `{"type":"user","uuid":"` + uuid + `","sessionId":"s1","timestamp":"2026-11-01T10:00:00Z","cwd":"/code/demo","message":{"role":"user","content":"` + text + `"}}` + "\n"
 	}

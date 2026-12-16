@@ -19,9 +19,7 @@ import (
 	"github.com/diffsec/bead/internal/ingest"
 )
 
-// activeWindow is how recently a transcript must have changed to count as
-// the file of a running session. Claude Code appends to that file, so
-// moving it would split the session in two.
+// An agent may still be appending to a recently changed transcript.
 const activeWindow = 10 * time.Minute
 
 // cmdForget deletes the matching turns from the log. Then it moves every
@@ -34,49 +32,85 @@ func cmdForget(ctx context.Context, log *eventlog.Log, args []string, in io.Read
 		return err
 	}
 	needle := strings.Join(flags.Args(), " ")
+	if strings.TrimSpace(needle) == "" {
+		return errors.New("forget: the text to match is empty")
+	}
+	if _, err := ingest.All(ctx, log); err != nil {
+		return err
+	}
 	turns, titles, err := log.Matching(ctx, needle)
 	if err != nil {
 		return err
 	}
-	root, err := ingest.ClaudeCodeRoot()
+	sets, err := ingest.TranscriptSets()
 	if err != nil {
 		return err
-	}
-	files, err := transcriptsContaining(root, needle)
-	if err != nil {
-		return err
-	}
-	var move, active []string
-	for _, f := range files {
-		if info, err := os.Stat(f); err == nil && time.Since(info.ModTime()) < activeWindow {
-			active = append(active, f)
-		} else {
-			move = append(move, f)
-		}
 	}
 	h, err := home()
 	if err != nil {
 		return err
 	}
-	archive := filepath.Join(h, "archive", "claude-code")
-	archived, err := transcriptsUnder(archive, needle)
-	if err != nil {
-		return err
+	re := needleRe(needle)
+	type relocation struct{ src, dst string }
+	var move []relocation
+	var active []string
+	archives := make([]string, 0, len(sets))
+	archivedCount := 0
+	for _, set := range sets {
+		archive := filepath.Join(h, "archive", set.Name)
+		archives = append(archives, archive)
+		archived, err := transcriptsUnder(archive, needle)
+		if err != nil {
+			return err
+		}
+		archivedCount += len(archived)
+		paths, err := set.Paths()
+		if err != nil {
+			return err
+		}
+		for _, path := range paths {
+			info, err := os.Stat(path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			data, err := os.ReadFile(path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !set.IsTranscript(data) || !re.Match(data) {
+				continue
+			}
+			if time.Since(info.ModTime()) < activeWindow {
+				active = append(active, path)
+				continue
+			}
+			rel, err := filepath.Rel(set.Root, path)
+			if err != nil {
+				return err
+			}
+			move = append(move, relocation{path, filepath.Join(archive, rel)})
+		}
 	}
 	p := &printer{w: out}
-	if len(turns) == 0 && len(titles) == 0 && len(files) == 0 && len(archived) == 0 {
+	if len(turns) == 0 && len(titles) == 0 && len(move) == 0 && len(active) == 0 && archivedCount == 0 {
 		p.f("No turn, session title or transcript contains that text.\n")
 		return p.err
 	}
 	p.f("%d turns and %d session titles in the log contain the text, %d transcript files, and %d archived transcripts.\n",
-		len(turns), len(titles), len(files), len(archived))
+		len(turns), len(titles), len(move)+len(active), archivedCount)
 	for _, t := range turns[:min(len(turns), 5)] {
 		p.f("  %s #%d %s %s: %s\n", t.SessionID, t.Seq, t.At, t.Kind, eventlog.Cut(strings.Join(strings.Fields(t.Text), " "), 100))
 	}
 	if len(move) > 0 {
-		p.f("These transcripts move to %s, with the text replaced by [forgotten]:\n", archive)
+		p.f("These transcripts will be archived with the text replaced by [forgotten]:\n")
 		for _, f := range move {
-			p.f("  %s\n", f)
+			p.f("  %s -> %s\n", f.src, f.dst)
 		}
 	}
 	if !*yes {
@@ -96,28 +130,27 @@ func cmdForget(ctx context.Context, log *eventlog.Log, args []string, in io.Read
 	}
 	p.f("Deleted %d turns from the log. bead will not read them again from the transcripts.\n", n)
 	for _, f := range move {
-		rel, err := filepath.Rel(root, f)
-		if err != nil {
-			return err
-		}
-		dst := filepath.Join(archive, rel)
-		clean, err := archiveRedacted(f, dst, needle)
+		clean, err := archiveRedacted(f.src, f.dst, needle)
 		if err != nil {
 			return err
 		}
 		if !clean {
-			p.f("WARNING: %s still contains the text in another encoding.\n", dst)
+			p.f("WARNING: %s still contains the text in another encoding.\n", f.dst)
 		}
 	}
-	changed, err := redactArchive(archive, needle)
-	if err != nil {
-		return err
+	changed := 0
+	for _, archive := range archives {
+		files, err := redactArchive(archive, needle)
+		if err != nil {
+			return err
+		}
+		changed += len(files)
 	}
-	if len(changed) > 0 {
-		p.f("Replaced the text in %d archived transcripts.\n", len(changed))
+	if changed > 0 {
+		p.f("Replaced the text in %d archived transcripts.\n", changed)
 	}
 	if len(move) > 0 {
-		p.f("Moved %d transcripts to %s.\n", len(move), archive)
+		p.f("Moved %d transcripts to %s.\n", len(move), filepath.Join(h, "archive"))
 	}
 	if len(active) > 0 {
 		p.f("%d transcripts changed in the last %s, so a session may still be writing them. They were not moved:\n",
@@ -149,32 +182,6 @@ func transcriptsUnder(dir, needle string) (out []string, err error) {
 	return out, err
 }
 
-// transcriptsContaining lists the transcript files under root that contain
-// needle, ignoring case.
-func transcriptsContaining(root, needle string) ([]string, error) {
-	if strings.TrimSpace(needle) == "" {
-		return nil, errors.New("forget: the text to match is empty")
-	}
-	re := needleRe(needle)
-	var out []string
-	for _, pattern := range []string{"*/*.jsonl", "*/*/subagents/*.jsonl"} {
-		files, err := filepath.Glob(filepath.Join(root, pattern))
-		if err != nil {
-			return nil, err
-		}
-		for _, f := range files {
-			data, err := os.ReadFile(f)
-			if err != nil {
-				return nil, err
-			}
-			if re.Match(data) {
-				out = append(out, f)
-			}
-		}
-	}
-	return out, nil
-}
-
 // needleRe matches needle as typed and as JSON escapes it, ignoring case.
 // Transcripts are JSON, so a quote or a newline in the text appears
 // escaped in the file.
@@ -192,8 +199,8 @@ func needleRe(needle string) *regexp.Regexp {
 }
 
 // archiveRedacted appends src to dst with every match of needle replaced,
-// then removes src. An archive that exists already is kept: Claude Code
-// can write a new file at the same path later, and both parts stay.
+// then removes src. An archive that exists already is kept: an agent can
+// write a new file at the same path later, and both parts stay.
 // clean is false if dst still contains the needle.
 func archiveRedacted(src, dst, needle string) (clean bool, err error) {
 	data, err := os.ReadFile(src)

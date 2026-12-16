@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+tag=${1:-}
+if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  printf 'usage: bash scripts/release-build vMAJOR.MINOR.PATCH\n' >&2
+  exit 1
+fi
+version=${tag#v}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p dist
+export CGO_ENABLED=0
+archives=()
+for os in darwin linux; do
+  for arch in amd64 arm64; do
+    GOOS=$os GOARCH=$arch go build -trimpath \
+      -ldflags "-s -w -X github.com/diffsec/bead/internal/buildinfo.Version=$version" \
+      -o "$work/bead" ./cmd/bead
+    archive="bead_${version}_${os}_${arch}.tar.gz"
+    tar -C "$work" -czf "dist/$archive" bead
+    archives+=("$archive")
+  done
+done
+(cd dist && shasum -a 256 "${archives[@]}" > checksums.txt)

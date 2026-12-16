@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/diffsec/bead/internal/buildinfo"
 	"github.com/diffsec/bead/internal/eventlog"
 	"github.com/diffsec/bead/internal/ingest"
 	"github.com/diffsec/bead/internal/mcp"
@@ -24,10 +25,11 @@ import (
 const usage = `usage: bead <command> [flags] [args]
 
 commands:
-  setup                      Read all transcripts, then register the bead MCP server with Claude Code
-                             (claude mcp add --scope user).
-  ingest                     Read new lines from the Claude Code transcripts into the log.
+  setup                      Import transcripts and register Bead with Claude Code (user scope).
+                             For OMP, configure bead mcp in the OMP mcp.json.
+  ingest                     Read new lines from Claude Code and OMP transcripts.
   status                     Show the log size and where it is.
+  version                    Print the Bead version.
   sessions [--project P] [--since DATE] [--limit N]
                              List sessions, newest first.
   search [--project P] [--session ID] [--recent] [--limit N] QUERY
@@ -72,28 +74,22 @@ func openLog() (*eventlog.Log, error) {
 	return eventlog.Open(filepath.Join(h, "log.db"))
 }
 
-func refresh(log *eventlog.Log) func(context.Context) (ingest.Report, error) {
-	return func(ctx context.Context) (ingest.Report, error) {
-		root, err := ingest.ClaudeCodeRoot()
-		if err != nil {
-			return ingest.Report{}, err
-		}
-		return ingest.ClaudeCode(ctx, log, root)
-	}
-}
-
 func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (err error) {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		_, err := io.WriteString(out, usage)
 		return err
 	}
 	cmd, args := args[0], args[1:]
+	if cmd == "version" || cmd == "--version" {
+		_, err := fmt.Fprintln(out, buildinfo.Version)
+		return err
+	}
 	log, err := openLog()
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, log.Close()) }()
-	ingestAll := refresh(log)
+	ingestAll := func(ctx context.Context) (ingest.Report, error) { return ingest.All(ctx, log) }
 	switch cmd {
 	case "ingest":
 		start := time.Now()

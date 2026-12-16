@@ -17,22 +17,17 @@ The log is one SQLite database, `<BEAD_HOME>/log.db`. `BEAD_HOME` defaults to `~
 | `sessions` | One row per session or subagent: id, parent, project, working directory, title, first and last turn time, turn count. |
 | `turns` | One row per event: user text, assistant text, thinking, tool call or tool result. Each row has a per-session `seq`. |
 | `turns_fts` | FTS5 index over `turns.text`, with the `porter unicode61` tokenizer. |
-| `sources` | The byte offset that each transcript file was read to. |
+| `sources`, `source_anchors` | Per-transcript byte offsets and fingerprints at the last complete line. |
 | `forgotten` | The keys of deleted turns. It holds no text. |
 
-A turn keeps its text verbatim, with two exceptions:
-
-- The importer removes `<system-reminder>` blocks. Claude Code repeats harness text, such as CLAUDE.md, in these blocks in every session, so they would match most searches.
-- The importer cuts a turn at 100,000 characters. The cut text ends with the count of characters it left out.
+A turn keeps the recorded text after removing repeated `<system-reminder>` blocks and trimming surrounding whitespace. Bead cuts text at 100,000 characters and reports how many characters were left out.
 
 ## Import
 
-bead reads Claude Code transcripts. Claude Code writes them to `~/.claude/projects/<project>/<session>.jsonl`, and subagents to `<session>/subagents/agent-<id>.jsonl`. `CLAUDE_CONFIG_DIR` moves that root.
-
-- The importer keeps lines of type `user` and `assistant`. It skips lines with `isMeta` or `isVisibleInTranscriptOnly`, and the request blobs that duplicate them. An `ai-title` line sets the session title.
-- Each run starts at the stored byte offset. It reads only complete lines, so a line that Claude Code is still writing waits for the next run.
-- If a file is shorter than the stored offset, the importer reads it again from the start. The unique key of each turn, `<line uuid>:<block index>`, skips turns that are already stored.
-- The turns of one file and its new offset commit in one transaction.
+- Claude Code writes `~/.claude/projects/<project>/<session>.jsonl` and `<session>/subagents/agent-<id>.jsonl`. Bead reads user and assistant events, skipping meta and transcript-only messages.
+- OMP writes session and subagent JSONL under `~/.omp/agent/sessions`. Bead reads the session header and title preamble, then imports user and assistant content, tool results and recorded summaries. Other harness entries and JSONL artifacts without a session header are ignored. Custom roots are described in the README.
+- Each run resumes at the last complete line. If the file shrank or the bytes at the saved boundary changed, Bead reads it again. Stable per-event keys skip turns already stored or forgotten.
+- Turns and the new checkpoint commit in one transaction.
 
 The MCP server imports new lines before every tool call. On this Mac a first import of 223 files (942 MB) took 15.4 s and gave 92,277 turns in a 183 MB database. A run with one changed file took 132 ms.
 
@@ -67,20 +62,19 @@ A query stops after 10 seconds. The tool returns at most `limit` rows and cuts e
 2. It clears every session title that contains the text.
 3. It records the deleted keys in `forgotten`, so a later import does not add the turns again.
 4. It optimizes the FTS index and truncates the WAL. With `secure_delete`, the freed pages are zeroed.
-5. It moves every Claude Code transcript that contains the text to `<BEAD_HOME>/archive/claude-code/`, at the same relative path. In the archived copy, each match is replaced by `[forgotten]`, so the rest of the session stays readable.
+5. It moves matching transcripts to `<BEAD_HOME>/archive/<harness>/`, at the same relative path. In the archived copy, each match is replaced by `[forgotten]`, so the rest of the session stays readable.
 6. It replaces the text in every file that is already in the archive.
 
 A match covers the text as typed and as JSON escapes it, because transcripts are JSON. If an archived file still contains the text in another encoding, bead prints a warning.
 
 Step 5 skips a transcript that changed in the last 10 minutes, because a running session can still append to it. Run the same forget again after that session ends. If Claude Code later writes a new file at an archived path, the next forget appends it to the archived file.
 
-A moved transcript leaves `~/.claude/projects`, so `claude --resume` no longer lists that session.
+A moved transcript is no longer available to resume in its harness. Files outside indexed transcripts, such as OMP artifacts, are not redacted.
 
 A forget covers only turns that exist when it runs. A later session that repeats the text adds new turns.
 
 ## Not built yet
 
 - The article proposes an L0 cache: a small set of values in context, each with references to its source events. bead does not build it until an eval on our own sessions shows that it helps.
-- Readers for harnesses other than Claude Code.
 - Sealing (encryption) of selected turns. Version 0.1 had an age vault for facts. Version 0.2 removed it.
 
